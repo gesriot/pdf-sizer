@@ -148,7 +148,7 @@ will kill the process via SIGHUP).
 
 ## Build
 
-The repository pins Rust 1.93.1 for compatibility with the GUI dependencies on macOS. Rustup selects it when Cargo runs from this directory. Building MozJPEG also requires a C compiler.
+The project uses stable Rust. Run `rustup update stable` to get the latest release. Building MozJPEG also requires a C compiler.
 
 ```bash
 git clone <repo>
