@@ -54,7 +54,7 @@ pub(crate) fn prepare_mrc_sources(
     let mut coded_pages = Vec::with_capacity(images.len());
     for ((path, img), &dpi) in images.iter().zip(dpis) {
         check_cancel(cancel)?;
-        let (source, coded) = prepare_page_with(img, dpi, Some(&mut coders))?;
+        let (source, coded) = prepare_page_with(img, dpi, Some(&mut coders), false)?;
         coded_pages.push(coded);
         let mask_info = match source.masks.first() {
             Some(m) => format!("маска {}×{} {:?} {} КБ", m.width, m.height, m.codec, m.data.len() / 1024),
@@ -120,7 +120,14 @@ pub(crate) fn prepare_mrc_sources(
 
 #[cfg(test)]
 pub(crate) fn prepare_page(img: &image::DynamicImage, dpi: f32) -> Result<MrcSource, Box<dyn std::error::Error>> {
-    Ok(prepare_page_with(img, dpi, None)?.0)
+    Ok(prepare_page_with(img, dpi, None, false)?.0)
+}
+
+/// Embedded images can be reused at different sizes. Estimate a scan resolution
+/// for segmentation; the PDF placement matrix continues to set the physical size.
+pub(crate) fn prepare_document_image(img: &image::DynamicImage) -> Result<MrcSource, Box<dyn std::error::Error>> {
+    let dpi = super::dpi::estimate_dpi(img.width().max(img.height()) as f32);
+    Ok(prepare_page_with(img, dpi, None, true)?.0)
 }
 
 /// Index of a page in the symbol coder of each mask level (`None`: page has no text).
@@ -132,6 +139,7 @@ fn prepare_page_with(
     img: &image::DynamicImage,
     dpi: f32,
     mut coders: Option<&mut [SymbolCoder; 2]>,
+    fax_only: bool,
 ) -> Result<(MrcSource, CodedPage), Box<dyn std::error::Error>> {
     let seg = segment_page(img, dpi);
     let rgb = img.to_rgb8();
@@ -145,7 +153,7 @@ fn prepare_page_with(
         let compact = (full / 2.0).max((MASK_MIN_DPI / dpi).min(1.0));
         for (level, ratio) in [full, compact].into_iter().enumerate() {
             let mask = downsample_mask(&seg.ink, w, h, ratio);
-            masks.push(encode_mask(&mask)?);
+            masks.push(encode_mask(&mask, fax_only)?);
             if let Some(coders) = coders.as_deref_mut() {
                 coded[level] = Some(coders[level].add_page(&mask));
             }
@@ -194,12 +202,12 @@ fn downsample_mask(ink: &[bool], w: usize, h: usize, ratio: f32) -> TextMask {
     }
 }
 
-fn encode_mask(mask: &TextMask) -> Result<MaskLayer, Box<dyn std::error::Error>> {
+fn encode_mask(mask: &TextMask, fax_only: bool) -> Result<MaskLayer, Box<dyn std::error::Error>> {
     // Encode both and pick the smaller. JBIG2 typically wins on A4-sized text masks
     // by 2–3×; G4 wins on tiny masks where JBIG2's fixed overhead dominates.
     let g4 = encode_text_mask_g4(mask)?;
-    let jbig2 = encode_text_mask_jbig2(mask)?;
-    let (data, codec) = if jbig2.len() < g4.len() {
+    let jbig2 = if fax_only { None } else { Some(encode_text_mask_jbig2(mask)?) };
+    let (data, codec) = if let Some(jbig2) = jbig2.filter(|data| data.len() < g4.len()) {
         (jbig2, MaskCodec::Jbig2)
     } else {
         (g4, MaskCodec::Ccitt)

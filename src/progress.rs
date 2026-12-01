@@ -14,6 +14,7 @@ pub(crate) type VariantId = usize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SearchPhase {
     LoadingImages,
+    PdfImages,
     Preprocessing,
     Jpeg,
     Jp2,

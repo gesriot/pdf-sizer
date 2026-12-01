@@ -12,7 +12,7 @@ use crate::progress::{
 #[derive(Parser, Debug)]
 #[command(
     name = "pdf-sizer",
-    about = "Подбор PDF-вариантов из папки изображений"
+    about = "Подбор вариантов сжатия готового PDF или папки изображений"
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -21,7 +21,7 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Подобрать PDF-варианты из указанной папки изображений
+    /// Подобрать варианты для готового PDF или папки изображений
     Run(RunArgs),
     /// Открыть native GUI
     Gui,
@@ -29,15 +29,15 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct RunArgs {
-    /// Папка с исходными изображениями
+    /// Исходный PDF или папка изображений
     #[arg(long)]
     input: PathBuf,
     /// Папка для PDF-вариантов
     #[arg(long)]
     output: Option<PathBuf>,
-    /// Целевой размер PDF в мегабайтах
+    /// Для PDF — жёсткий лимит в десятичных МБ (по умолчанию 19.7), для папки — цель в МиБ
     #[arg(long)]
-    target_mb: f64,
+    target_mb: Option<f64>,
     /// 3x3 median filter для удаления одиночного шума
     #[arg(long)]
     despeckle: bool,
@@ -48,13 +48,15 @@ struct RunArgs {
     #[arg(long)]
     deskew: bool,
     /// Кодек/режим подбора вариантов
-    #[arg(long, alias = "mode", value_enum, default_value_t = CodecArg::Jpeg)]
-    codec: CodecArg,
+    #[arg(long, alias = "mode", value_enum)]
+    codec: Option<CodecArg>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum CodecArg {
     Jpeg,
+    #[value(name = "jpegtrim")]
+    JpegTrim,
     Jp2,
     Mrc,
     Auto,
@@ -64,6 +66,7 @@ impl From<CodecArg> for CodecChoice {
     fn from(value: CodecArg) -> Self {
         match value {
             CodecArg::Jpeg => Self::Jpeg,
+            CodecArg::JpegTrim => Self::JpegTrim,
             CodecArg::Jp2 => Self::Jp2,
             CodecArg::Mrc => Self::Mrc,
             CodecArg::Auto => Self::Auto,
@@ -179,9 +182,17 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let output = args
         .output
         .unwrap_or_else(|| default_output_dir(&args.input));
+    let pdf = args.input.is_file();
+    let target_mb = args
+        .target_mb
+        .or(pdf.then_some(19.7))
+        .ok_or("Для папки изображений укажите --target-mb")?;
+    let codec = args
+        .codec
+        .unwrap_or(if pdf { CodecArg::Auto } else { CodecArg::Jpeg });
     let opts = RunOpts {
-        target_mb: args.target_mb,
-        tolerance_mb: default_tolerance(args.target_mb),
+        target_mb,
+        tolerance_mb: default_tolerance(target_mb),
         input: args.input,
         output,
         preproc: PreprocOpts {
@@ -189,7 +200,7 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
             flatten_threshold: args.flatten.unwrap_or(0),
             deskew: args.deskew,
         },
-        codec: args.codec.into(),
+        codec: codec.into(),
     };
     run_engine(&opts)
 }
@@ -268,7 +279,12 @@ fn default_tolerance(target_mb: f64) -> f64 {
     target_mb * 0.1
 }
 
-fn default_output_dir(input: &Path) -> PathBuf {
+pub(crate) fn default_output_dir(input: &Path) -> PathBuf {
     let ts = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    input.join("pdf-sizer-output").join(ts)
+    let parent = if input.is_file() {
+        input.parent().unwrap_or(Path::new("."))
+    } else {
+        input
+    };
+    parent.join("pdf-sizer-output").join(ts)
 }

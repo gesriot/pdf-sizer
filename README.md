@@ -1,7 +1,7 @@
 # pdf-sizer
 
-Pack a folder of scanned images into compact PDFs that hit a target file size.
-The tool generates multiple variants, each at the same size but with a different
+Shrink an existing PDF to a hard byte limit, or pack a folder of scanned images into PDFs at a target size.
+The tool generates multiple variants, with different
 quality/scale trade-off – you pick the one that looks best.
 
 Supports JPEG, JPEG 2000, and MRC (Mixed Raster Content) compression, plus
@@ -15,7 +15,10 @@ optional scan preprocessing (despeckle, background flattening, deskew).
 # GUI
 pdf-sizer
 
-# CLI
+# Email attachment, at most 19,700,000 bytes per file
+pdf-sizer run --input ./document.pdf --target-mb 19.7
+
+# Folder of scans
 pdf-sizer run --input ./scans --target-mb 20
 
 # Legacy shorthand (deprecated)
@@ -24,7 +27,18 @@ pdf-sizer 20          # reads images/ next to the binary
 
 ---
 
-## How it works
+## Existing PDF
+
+Choose **Готовый PDF**, select the document, and use **Сравнить все методы**.
+The default limit is **19.7 MB** (19,700,000 bytes). Every probe starts with the source document. The app measures each complete PDF and saves only distinct variants within the limit. Existing output names receive a numeric suffix. Open individual results to compare small type, line art and photographs at the same zoom.
+
+* JPEG searches quality at 100% and 97% resolution. A third profile holds quality at 88 and searches resolution. At qualities 98–100 the first two profiles preserve full chroma resolution.
+* JPEGtrim requantizes existing JPEG coefficients at full resolution. For other rasters or smaller dimensions it starts with a high-quality JPEG. The search varies its perceptual threshold and image scale.
+* JPEG 2000 varies bitrate and can reduce resolution. MRC separates scan text and pictures, with a lossless CCITT G4 text mask inside a PDF form.
+* Image replacements keep page content, OCR, text, annotations, links and shared resources in the document. Supported inputs include common 8-bit grayscale and RGB JPEG, JPEG 2000, raw and Flate streams (including PNG predictors). Masked images, inline images and unsupported colour spaces stay in place. Their size can prevent reaching the limit. Encrypted and signed documents are excluded from rewriting.
+* A source that already fits is copied byte for byte. If lossless repacking alone reaches the limit, the app saves that version at original quality. The source file is always retained.
+
+## Folder of images
 
 For each quality level the tool runs a **binary search** over the scale factor
 to find the exact downscale that produces a PDF within `target ± tolerance`.
@@ -37,8 +51,7 @@ JPEG q=98   scale=89%  →  variant_q098_s089.pdf   (20.0 MB)
 JPEG q=97   scale=95%  →  variant_q097_s095.pdf   (19.8 MB)  ← most detail
 ```
 
-In the GUI, results are sorted by file size (largest first) so the
-highest-quality variants appear at the top. A **Recommended** section
+In the GUI, results are sorted by file size (largest first). A **Recommended** section
 highlights four picks automatically: best for text, balanced, maximum
 detail, smallest. The CLI prints variants in generation order without
 recommendations.
@@ -49,10 +62,11 @@ recommendations.
 
 | Mode | Filter in PDF | Best for |
 |---|---|---|
-| `jpeg` (CLI default) | `DCTDecode` | General purpose; fastest |
+| `jpeg` (folder CLI default) | `DCTDecode` | General purpose; fastest |
 | `jp2` | `JPXDecode` | Better at low bitrates; softer artefacts |
 | `mrc` | `JBIG2Decode`/`CCITTFaxDecode` + `DCTDecode` | Scanned text: 1-bit text mask (JBIG2 symbol dictionary), text colour, low-res background, pictures cut out |
-| `auto` (GUI default) | all three | Generates JPEG + JP2 + MRC variants in one run |
+| `jpegtrim` (PDF input) | `DCTDecode` | Perceptual JPEG requantization |
+| `auto` (GUI and PDF CLI default) | multiple | Compares the available methods |
 
 ### MRC layers
 
@@ -102,22 +116,22 @@ Optional scan cleanup applied before compression (does not affect source files):
 ## CLI reference
 
 ```
-pdf-sizer run --input <DIR> [--output <DIR>] --target-mb <N>
+pdf-sizer run --input <PDF|DIR> [--output <DIR>] [--target-mb <N>]
               [--despeckle] [--flatten[=<0-255>]] [--deskew]
-              [--codec=jpeg|jp2|mrc|auto]
+              [--codec=jpeg|jpegtrim|jp2|mrc|auto]
 
 Options:
-  --input          Source folder with images
+  --input          PDF file or source folder with images
   --output         Destination folder for PDF variants
-                   Default: <input>/pdf-sizer-output/<timestamp>/
-  --target-mb      Target file size in megabytes
-  --codec          Compression mode (default: jpeg)
+                   Uses pdf-sizer-output/<timestamp>/ inside the source folder or beside the input PDF
+  --target-mb      PDF limit in decimal MB, or folder target in MiB
+  --codec          Compression mode (PDF default: auto, folder default: jpeg)
   --despeckle      Apply median filter
   --flatten[=N]    Flatten background (N = strength, default 30)
   --deskew         Correct page skew
 ```
 
-The tolerance window defaults to **10 % of target** (e.g. ±2 MB for a 20 MB
+In folder mode the tolerance window defaults to **10 % of target** (e.g. ±2 MiB for a 20 MiB
 target). Adjust it in the GUI with the `±` field next to the size slider.
 
 ---
@@ -134,8 +148,7 @@ will kill the process via SIGHUP).
 
 ## Build
 
-Requires Rust 1.85+ (edition 2024) and a C compiler (for MozJPEG and
-OpenJPEG, both built automatically from source).
+The repository pins Rust 1.93.1 for compatibility with the GUI dependencies on macOS. Rustup selects it when Cargo runs from this directory. Building MozJPEG also requires a C compiler.
 
 ```bash
 git clone <repo>
@@ -211,4 +224,4 @@ Images are sorted alphabetically – that order becomes the page order in the PD
 
 ## License
 
-MIT – see [LICENSE](LICENSE).
+MIT – see [LICENSE](LICENSE)

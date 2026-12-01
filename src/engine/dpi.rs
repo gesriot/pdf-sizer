@@ -129,7 +129,7 @@ pub(crate) fn page_dpi(path: &Path, w: u32, h: u32) -> f32 {
     estimate_dpi(long)
 }
 
-fn estimate_dpi(long_px: f32) -> f32 {
+pub(super) fn estimate_dpi(long_px: f32) -> f32 {
     let raw = long_px / A4_LONG_IN;
     STANDARD_DPI
         .iter()

@@ -2269,6 +2269,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpegtrim"
+version = "1.0.0"
+
+[[package]]
 name = "js-sys"
 version = "0.3.95"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3066,15 +3070,19 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "fax",
+ "flate2",
  "image 0.25.9",
  "imageproc",
  "jbig2enc-rust",
+ "jpegtrim",
  "justbig2",
+ "lopdf",
  "mozjpeg",
  "opener",
  "openjp2",
  "pdf-writer",
  "rfd",
+ "tempfile",
 ]
 
 [[package]]

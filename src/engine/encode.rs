@@ -198,6 +198,12 @@ pub(crate) fn encode_mozjpeg(
     quality: u8,
     grayscale: bool,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    encode_mozjpeg_sampled(pixels, w, h, quality, grayscale, false)
+}
+
+fn encode_mozjpeg_sampled(
+    pixels: &[u8], w: u32, h: u32, quality: u8, grayscale: bool, full_chroma: bool,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let colorspace = if grayscale {
         MozCs::JCS_GRAYSCALE
     } else {
@@ -211,8 +217,8 @@ pub(crate) fn encode_mozjpeg(
     comp.set_optimize_scans(true);
     comp.set_optimize_coding(true);
     if !grayscale {
-        // 4:2:0 chroma subsampling: imperceptible on photos, ~30% savings on chroma channels
-        comp.set_chroma_sampling_pixel_sizes((2, 2), (2, 2));
+        let step = if full_chroma { (1, 1) } else { (2, 2) };
+        comp.set_chroma_sampling_pixel_sizes(step, step);
     }
 
     let mut comp = comp.start_compress(Vec::new())?;
@@ -224,6 +230,12 @@ pub(crate) fn encode_raster_as_jpeg(
     img: &image::DynamicImage,
     quality: u8,
     scale: f64,
+) -> Result<Frame, Box<dyn std::error::Error>> {
+    encode_raster_sampled(img, quality, scale, false)
+}
+
+pub(super) fn encode_raster_sampled(
+    img: &image::DynamicImage, quality: u8, scale: f64, full_chroma: bool,
 ) -> Result<Frame, Box<dyn std::error::Error>> {
     let (orig_w, orig_h) = img.dimensions();
     let new_w = ((orig_w as f64) * scale).round() as u32;
@@ -246,7 +258,7 @@ pub(crate) fn encode_raster_as_jpeg(
     } else {
         let rgb = resized.to_rgb8();
         let (w, h) = rgb.dimensions();
-        let bytes = encode_mozjpeg(rgb.as_raw(), w, h, quality, false)?;
+        let bytes = encode_mozjpeg_sampled(rgb.as_raw(), w, h, quality, false, full_chroma)?;
         Ok((bytes, w, h, Cs::Rgb, PdfFilter::Dct))
     }
 }

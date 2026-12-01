@@ -88,6 +88,7 @@ pub(crate) struct MrcFrame<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CodecChoice {
     Jpeg,
+    JpegTrim,
     Jp2,
     Mrc,
     Auto,

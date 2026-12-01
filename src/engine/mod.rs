@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod dpi;
+mod document;
 mod encode;
 mod jbig2sym;
 mod mrc;
@@ -241,9 +242,17 @@ pub(crate) fn run_search(
 ) -> Result<SearchSummary, Box<dyn std::error::Error>> {
     let target_bytes = (run_opts.target_mb * 1024.0 * 1024.0) as u64;
 
-    match run_search_inner(run_opts, reporter, cancel) {
+    let pdf = run_opts.input.is_file();
+    let result = if pdf {
+        document::run(run_opts, reporter, cancel)
+    } else if run_opts.codec == CodecChoice::JpegTrim {
+        Err("Режим JPEGtrim доступен для готового PDF".into())
+    } else {
+        run_search_inner(run_opts, reporter, cancel)
+    };
+    match result {
         Ok(mut summary) => {
-            let recommendations = recommend_variants(&summary.variants, target_bytes);
+            let recommendations = if pdf { Vec::new() } else { recommend_variants(&summary.variants, target_bytes) };
             reporter.report(ProgressEvent::Recommendations(recommendations.clone()));
             reporter.report(ProgressEvent::Finished {
                 status: FinishStatus::Success,

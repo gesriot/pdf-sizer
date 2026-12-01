@@ -4,7 +4,14 @@ version = "2.0.0"
 edition = "2024"
 description = "GUI + CLI tool to pack scanned images into PDFs at a target file size, with JPEG, JPEG 2000 and MRC compression and optional scan preprocessing"
 
+[workspace]
+members = ["jpegtrim"]
+
 [dependencies]
+jpegtrim = { path = "jpegtrim" }
+lopdf = { version = "0.39", default-features = false }
+flate2 = "1"
+tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"

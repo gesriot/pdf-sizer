@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 
-use chrono::Local;
+use crate::cli::default_output_dir;
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
 
@@ -16,7 +16,9 @@ use crate::progress::{
 
 pub(crate) fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_icon(app_icon()),
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(app_icon())
+            .with_inner_size([980.0, 760.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -24,7 +26,7 @@ pub(crate) fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         native_options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::light());
-            Box::new(PdfSizerApp::new(cc))
+            Box::new(PdfSizerApp::new())
         }),
     )?;
     Ok(())
@@ -83,6 +85,10 @@ impl ProgressReporter for GuiReporter {
 
 pub(crate) struct PdfSizerApp {
     input_dir: Option<PathBuf>,
+    input_pdf: Option<PathBuf>,
+    pdf_mode: bool,
+    pdf_limit: f64,
+    pdf_codec: CodecChoice,
     output_dir: Option<PathBuf>,
     target_mb: f64,
     /// Accepted deviation in MB. Shown and edited directly by the user.
@@ -107,9 +113,13 @@ pub(crate) struct PdfSizerApp {
 }
 
 impl PdfSizerApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new() -> Self {
         Self {
             input_dir: None,
+            input_pdf: None,
+            pdf_mode: true,
+            pdf_limit: 19.7,
+            pdf_codec: CodecChoice::Auto,
             output_dir: None,
             target_mb: 20.0,
             tolerance_mb: 2.0, // 10 % of the 20 MB default
@@ -141,8 +151,13 @@ impl PdfSizerApp {
     }
 
     fn start_run(&mut self, ctx: &egui::Context) {
-        let Some(input_dir) = self.input_dir.clone() else {
-            self.log(LogLevel::Error, "Выберите папку с изображениями");
+        let Some(input_dir) = (if self.pdf_mode {
+            &self.input_pdf
+        } else {
+            &self.input_dir
+        })
+        .clone() else {
+            self.log(LogLevel::Error, "Выберите источник");
             return;
         };
 
@@ -154,14 +169,26 @@ impl PdfSizerApp {
         let opts = RunOpts {
             input: input_dir,
             output: output_dir.clone(),
-            target_mb: self.target_mb,
+            target_mb: if self.pdf_mode {
+                self.pdf_limit
+            } else {
+                self.target_mb
+            },
             tolerance_mb: self.tolerance_mb,
             preproc: PreprocOpts {
-                despeckle: self.preproc.despeckle,
-                flatten_threshold: self.preproc.flatten_threshold,
-                deskew: self.preproc.deskew,
+                despeckle: !self.pdf_mode && self.preproc.despeckle,
+                flatten_threshold: if self.pdf_mode {
+                    0
+                } else {
+                    self.preproc.flatten_threshold
+                },
+                deskew: !self.pdf_mode && self.preproc.deskew,
             },
-            codec: self.codec,
+            codec: if self.pdf_mode {
+                self.pdf_codec
+            } else {
+                self.codec
+            },
         };
 
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -187,7 +214,15 @@ impl PdfSizerApp {
         self.last_output_dir = Some(output_dir);
 
         thread::spawn(move || {
-            let _ = engine::run_search(&opts, &reporter, &worker_cancel);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine::run_search(&opts, &reporter, &worker_cancel).is_ok()
+            }))
+            .is_err()
+            {
+                reporter.report(ProgressEvent::Finished {
+                    status: FinishStatus::Failed("Обработка прервана внутренней ошибкой".into()),
+                });
+            }
         });
     }
 
@@ -218,7 +253,12 @@ impl PdfSizerApp {
                     self.current_page = format!("Найдено изображений: {count}");
                 }
                 ProgressEvent::CurrentPage { path, index, total } => {
-                    self.current_page = format!("Страница {index}/{total}: {path}");
+                    let unit = if self.current_phase == Some(SearchPhase::PdfImages) {
+                        "Изображение"
+                    } else {
+                        "Страница"
+                    };
+                    self.current_page = format!("{unit} {index}/{total}: {path}");
                 }
                 ProgressEvent::SettingStarted {
                     codec,
@@ -234,8 +274,7 @@ impl PdfSizerApp {
                     self.current_probe_scale = Some(scale);
                 }
                 ProgressEvent::VariantReady(info) => {
-                    // Insert in descending size order so the largest (best quality) variants
-                    // appear at the top of the list as they arrive.
+                    // Keep the result table sorted as variants arrive.
                     let pos = self
                         .variants
                         .partition_point(|r| r.info.size_bytes >= info.size_bytes);
@@ -279,52 +318,97 @@ impl PdfSizerApp {
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(248, 246, 239))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 10.0;
 
                 ui.horizontal(|ui| {
-                    ui.label("Папка с изображениями:");
-                    path_label(ui, self.input_dir.as_deref(), "не выбрана");
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Выбрать..."))
-                        .clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.selectable_value(&mut self.pdf_mode, true, "Готовый PDF");
+                        ui.selectable_value(&mut self.pdf_mode, false, "Папка изображений");
+                    });
+                });
+                if self.pdf_mode {
+                    let pick = path_row(
+                        ui,
+                        None,
+                        self.input_pdf.as_deref(),
+                        "Файл не выбран",
+                        |ui| {
+                            ui.add_enabled(!busy, egui::Button::new("Выбрать PDF…"))
+                                .clicked()
+                        },
+                    );
+                    if pick
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PDF", &["pdf"])
+                            .pick_file()
                     {
+                        self.input_pdf = Some(path);
+                    }
+                } else {
+                    let pick = path_row(
+                        ui,
+                        Some("Папка с изображениями:"),
+                        self.input_dir.as_deref(),
+                        "не выбрана",
+                        |ui| {
+                            ui.add_enabled(!busy, egui::Button::new("Выбрать..."))
+                                .clicked()
+                        },
+                    );
+                    if pick && let Some(path) = rfd::FileDialog::new().pick_folder() {
                         self.input_dir = Some(path);
                     }
-                });
+                }
+
+                let (pick, reset) = path_row(
+                    ui,
+                    Some("Куда сохранить PDF:"),
+                    self.output_dir.as_deref(),
+                    "автоматически в pdf-sizer-output",
+                    |ui| {
+                        let reset = ui
+                            .add_enabled(
+                                !busy && self.output_dir.is_some(),
+                                egui::Button::new("Auto"),
+                            )
+                            .clicked();
+                        let pick = ui
+                            .add_enabled(!busy, egui::Button::new("Выбрать..."))
+                            .clicked();
+                        (pick, reset)
+                    },
+                );
+                if reset {
+                    self.output_dir = None;
+                } else if pick && let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.output_dir = Some(path);
+                }
 
                 ui.horizontal(|ui| {
-                    ui.label("Куда сохранить PDF:");
-                    path_label(
-                        ui,
-                        self.output_dir.as_deref(),
-                        "auto: внутри input/pdf-sizer-output",
-                    );
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Выбрать..."))
-                        .clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.output_dir = Some(path);
+                    if self.pdf_mode {
+                        ui.label("Максимальный размер файла");
+                        ui.add_enabled(
+                            !busy,
+                            egui::DragValue::new(&mut self.pdf_limit)
+                                .speed(0.1)
+                                .clamp_range(0.001..=10000.0)
+                                .min_decimals(1)
+                                .max_decimals(3)
+                                .suffix(" МБ"),
+                        );
+                        ui.weak(format!(
+                            "{} байт",
+                            (self.pdf_limit * 1_000_000.0).floor() as u64
+                        ));
+                        return;
                     }
-                    if ui
-                        .add_enabled(
-                            !busy && self.output_dir.is_some(),
-                            egui::Button::new("Auto"),
-                        )
-                        .clicked()
-                    {
-                        self.output_dir = None;
-                    }
-                });
-
-                ui.horizontal(|ui| {
                     ui.label("Целевой размер:");
                     let old_target = self.target_mb;
                     ui.add_enabled(
                         !busy,
                         egui::Slider::new(&mut self.target_mb, 1.0..=200.0)
-                            .text("MB")
+                            .text("МиБ")
                             .clamp_to_range(true),
                     );
                     // Auto-follow: if the user has never touched the tolerance field,
@@ -342,7 +426,7 @@ impl PdfSizerApp {
                             .clamp_range(0.1..=50.0)
                             .min_decimals(1)
                             .max_decimals(1)
-                            .suffix(" MB"),
+                            .suffix(" МиБ"),
                     );
                     if self.tolerance_mb != before {
                         self.tolerance_user_set = true;
@@ -352,45 +436,61 @@ impl PdfSizerApp {
                 ui.horizontal(|ui| {
                     ui.label("Режим:");
                     ui.add_enabled_ui(!busy, |ui| {
+                        let codec = if self.pdf_mode {
+                            &mut self.pdf_codec
+                        } else {
+                            &mut self.codec
+                        };
                         egui::ComboBox::from_id_source("codec_choice")
-                            .selected_text(codec_label(self.codec))
+                            .selected_text(codec_label(*codec))
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.codec, CodecChoice::Auto, "Авто");
                                 ui.selectable_value(
-                                    &mut self.codec,
-                                    CodecChoice::Jpeg,
-                                    "Только JPEG",
+                                    codec,
+                                    CodecChoice::Auto,
+                                    "Сравнить все методы",
                                 );
-                                ui.selectable_value(&mut self.codec, CodecChoice::Jp2, "JPEG2000");
-                                ui.selectable_value(&mut self.codec, CodecChoice::Mrc, "MRC");
+                                if self.pdf_mode {
+                                    ui.selectable_value(codec, CodecChoice::JpegTrim, "JPEGtrim");
+                                }
+                                ui.selectable_value(codec, CodecChoice::Jpeg, "Только JPEG");
+                                ui.selectable_value(codec, CodecChoice::Jp2, "JPEG2000");
+                                ui.selectable_value(codec, CodecChoice::Mrc, "MRC");
                             });
                     });
                 });
 
-                egui::CollapsingHeader::new("Препроцессинг")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(!busy, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(&mut self.preproc.despeckle, "Despeckle");
-                                ui.checkbox(&mut self.preproc.deskew, "Deskew");
+                if !self.pdf_mode {
+                    egui::CollapsingHeader::new("Препроцессинг")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut self.preproc.despeckle, "Despeckle");
+                                    ui.checkbox(&mut self.preproc.deskew, "Deskew");
 
-                                let mut flatten = self.preproc.flatten_threshold > 0;
-                                if ui.checkbox(&mut flatten, "Background flatten").changed() {
-                                    self.preproc.flatten_threshold = if flatten { 30 } else { 0 };
-                                }
-                                ui.add_enabled(
-                                    flatten,
-                                    egui::DragValue::new(&mut self.preproc.flatten_threshold)
-                                        .clamp_range(1..=255)
-                                        .speed(1),
-                                );
+                                    let mut flatten = self.preproc.flatten_threshold > 0;
+                                    if ui.checkbox(&mut flatten, "Background flatten").changed() {
+                                        self.preproc.flatten_threshold =
+                                            if flatten { 30 } else { 0 };
+                                    }
+                                    ui.add_enabled(
+                                        flatten,
+                                        egui::DragValue::new(&mut self.preproc.flatten_threshold)
+                                            .clamp_range(1..=255)
+                                            .speed(1),
+                                    );
+                                });
                             });
                         });
-                    });
+                }
 
                 ui.horizontal(|ui| {
-                    let can_start = !busy && self.input_dir.is_some();
+                    let can_start = !busy
+                        && if self.pdf_mode {
+                            self.input_pdf.is_some()
+                        } else {
+                            self.input_dir.is_some()
+                        };
                     if ui
                         .add_enabled(
                             can_start,
@@ -423,7 +523,7 @@ impl PdfSizerApp {
         let setting = if self.current_setting_label.is_empty() {
             String::new()
         } else if let Some(scale) = self.current_probe_scale {
-            format!(" — {}, scale {}%", self.current_setting_label, scale)
+            format!(" — {}, масштаб {}%", self.current_setting_label, scale)
         } else {
             format!(" — {}", self.current_setting_label)
         };
@@ -452,22 +552,13 @@ impl PdfSizerApp {
                             .setting_progress
                             .map(|(i, t)| format!("шаг {i}/{t}"))
                             .unwrap_or_default();
-                        ui.add(
-                            egui::ProgressBar::new(0.0)
-                                .desired_width(f32::INFINITY)
-                                .animate(true)
-                                .text(label),
-                        );
+                        ui.add(egui::ProgressBar::new(0.0).animate(true).text(label));
                     }
                     AppState::Done | AppState::Cancelled => {
-                        ui.add(
-                            egui::ProgressBar::new(1.0)
-                                .desired_width(f32::INFINITY)
-                                .text("готово"),
-                        );
+                        ui.add(egui::ProgressBar::new(1.0).text("готово"));
                     }
                     _ => {
-                        ui.add(egui::ProgressBar::new(0.0).desired_width(f32::INFINITY));
+                        ui.add(egui::ProgressBar::new(0.0));
                     }
                 }
             });
@@ -526,7 +617,7 @@ impl PdfSizerApp {
                     .show(ui, |ui| {
                         ui.strong("Оставить");
                         ui.strong("Параметр");
-                        ui.strong("Scale");
+                        ui.strong("Масштаб");
                         ui.strong("Размер");
                         ui.strong("Файл");
                         ui.strong("Действия");
@@ -536,7 +627,8 @@ impl PdfSizerApp {
                             ui.checkbox(&mut row.kept, "");
                             ui.label(&row.info.setting);
                             ui.label(format!("{}%", row.info.scale_pct));
-                            ui.label(format_size(row.info.size_bytes));
+                            ui.label(format_size(row.info.size_bytes))
+                                .on_hover_text(format!("{} байт", row.info.size_bytes));
                             ui.label(file_name(&row.info.filename));
                             ui.horizontal(|ui| {
                                 if ui.button("Открыть").clicked() {
@@ -663,14 +755,28 @@ impl eframe::App for PdfSizerApp {
     }
 }
 
-fn path_label(ui: &mut egui::Ui, path: Option<&Path>, fallback: &str) {
-    let text = path
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| fallback.to_string());
-    ui.add_sized(
-        [420.0, 20.0],
-        egui::Label::new(egui::RichText::new(text).monospace()).truncate(true),
-    );
+fn path_row<R>(
+    ui: &mut egui::Ui,
+    caption: Option<&str>,
+    path: Option<&Path>,
+    fallback: &str,
+    buttons: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        if let Some(caption) = caption {
+            ui.label(caption);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let result = buttons(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let text = path.map_or_else(|| fallback.into(), |p| p.to_string_lossy());
+                ui.add(egui::Label::new(egui::RichText::new(text).monospace()).truncate(true));
+            });
+            result
+        })
+        .inner
+    })
+    .inner
 }
 
 fn recommendation_card(
@@ -735,6 +841,7 @@ fn phase_label(phase: SearchPhase) -> &'static str {
     match phase {
         SearchPhase::LoadingImages => "загрузка изображений",
         SearchPhase::Preprocessing => "препроцессинг",
+        SearchPhase::PdfImages => "сжатие изображений PDF",
         SearchPhase::Jpeg => "JPEG",
         SearchPhase::Jp2 => "JP2",
         SearchPhase::Mrc => "MRC",
@@ -743,7 +850,8 @@ fn phase_label(phase: SearchPhase) -> &'static str {
 
 fn codec_label(codec: CodecChoice) -> &'static str {
     match codec {
-        CodecChoice::Auto => "Авто",
+        CodecChoice::Auto => "Сравнить все методы",
+        CodecChoice::JpegTrim => "JPEGtrim",
         CodecChoice::Jpeg => "JPEG",
         CodecChoice::Jp2 => "JP2",
         CodecChoice::Mrc => "MRC",
@@ -751,7 +859,7 @@ fn codec_label(codec: CodecChoice) -> &'static str {
 }
 
 fn format_size(size_bytes: u64) -> String {
-    format!("{:.1} MB", size_bytes as f64 / (1024.0 * 1024.0))
+    format!("{:.3} МБ", size_bytes as f64 / 1_000_000.0)
 }
 
 fn file_name(path: &Path) -> String {
@@ -759,11 +867,6 @@ fn file_name(path: &Path) -> String {
         .and_then(|name| name.to_str())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| path.display().to_string())
-}
-
-fn default_output_dir(input: &Path) -> PathBuf {
-    let ts = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    input.join("pdf-sizer-output").join(ts)
 }
 
 fn reveal_path(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -801,6 +904,50 @@ mod tests {
             setting: "q=080".to_string(),
             scale_pct: 75,
             size_bytes: 20 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn settings_and_status_follow_window_width() {
+        let ctx = egui::Context::default();
+        let mut app = PdfSizerApp::new();
+        let path = format!("/Documents/{}scan.pdf", "long-directory/".repeat(5));
+        app.input_pdf = Some(PathBuf::from(&path));
+        app.input_dir = Some(PathBuf::from(&path));
+        app.state = AppState::Done;
+        for pdf_mode in [true, false] {
+            app.pdf_mode = pdf_mode;
+            for width in [1280.0, 420.0, 980.0] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 760.0),
+                    )),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let panel = ui.available_rect_before_wrap().x_range();
+                        let settings = ui.scope(|ui| app.render_inputs(ui, ctx)).response.rect;
+                        let status = ui.scope(|ui| app.render_status(ui)).response.rect;
+                        assert_eq!(settings.x_range(), panel);
+                        assert_eq!(status.x_range(), panel);
+                    });
+                });
+                let label = output
+                    .shapes
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        egui::Shape::Text(text) if text.galley.text() == path => Some(&text.galley),
+                        _ => None,
+                    })
+                    .expect("source path rendered");
+                assert_eq!(
+                    label.elided,
+                    width == 420.0,
+                    "width={width}, pdf_mode={pdf_mode}"
+                );
+            }
         }
     }
 
