@@ -2,7 +2,7 @@
 mod images;
 
 use images::{Raster, drawn_images, read_image};
-use lopdf::{Document, Object, ObjectId, Stream, dictionary};
+use lopdf::{Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
@@ -146,7 +146,7 @@ fn install_form(doc: &mut Document, id: ObjectId, bytes: &[u8]) -> Result<()> {
     );
     let page = layers.page_iter().next().ok_or("пустой MRC")?;
     let resources = layers.get_dictionary(page)?.get(b"Resources")?.clone();
-    let content = layers.get_page_content(page)?;
+    let content = layers.get_page_content(page);
     let form = Stream::new(
         dictionary! {"Type"=>"XObject","Subtype"=>"Form",
             "BBox"=>vec![0.into(),0.into(),1.into(),1.into()], "Resources"=>resources,
@@ -421,10 +421,23 @@ pub(super) fn run(
     }
     reporter.report(ProgressEvent::Phase(SearchPhase::LoadingImages));
     let input = fs::read(&opts.input)?;
-    let mut doc = Document::load_mem(&input)?;
-    if input.len() as u64 <= limit {
+    let fits = input.len() as u64 <= limit;
+    // A file that already fits may be copied verbatim only if it opens without repair.
+    if fits
+        && Document::load_mem_with_options(
+            &input,
+            LoadOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .is_ok_and(|doc| doc.is_encrypted() || doc.page_iter().next().is_some())
+    {
         return retained(opts, &input, limit, "Исходное качество", reporter);
     }
+    let mut doc = Document::load_mem(&input)
+        .map_err(|e| format!("Не удалось прочитать структуру PDF: {e}"))?;
+    let recovered = fits || doc.xref_recovery.is_some();
     drop(input);
     if doc.trailer.has(b"Encrypt") || doc.was_encrypted() {
         return Err("сжатие зашифрованного PDF не поддерживается".into());
@@ -441,6 +454,20 @@ pub(super) fn run(
     if doc.page_iter().next().is_none() {
         return Err("в документе нет страниц".into());
     }
+    if recovered {
+        let pages = doc.catalog()?.get_deref(b"Pages", &doc)?.as_dict()?;
+        let declared = pages.get_deref(b"Count", &doc)?.as_i64()?;
+        let mut found = 0;
+        for page in doc.page_iter() {
+            if !doc.get_dictionary(page).is_ok_and(|d| d.has_type(b"Page")) {
+                return Err("не удалось восстановить объект страницы PDF".into());
+            }
+            found += 1;
+        }
+        if usize::try_from(declared).ok() != Some(found) {
+            return Err("не удалось восстановить все страницы PDF".into());
+        }
+    }
     doc.trailer.remove(b"Prev");
     doc.trailer.remove(b"XRefStm");
     doc.trailer.remove(b"DecodeParms");
@@ -448,13 +475,21 @@ pub(super) fn run(
     if reachable.iter().any(|id| !doc.objects.contains_key(id)) {
         return Err("в PDF есть ссылка на отсутствующий объект".into());
     }
+    if recovered {
+        report_info(reporter, "Восстановлена структура PDF.");
+    }
     let reachable: HashSet<_> = reachable.into_iter().collect();
     doc.objects.retain(|id, _| reachable.contains(id));
     doc.compress();
     let mut compact = Vec::new();
     doc.save_to(&mut compact)?;
     if compact.len() as u64 <= limit {
-        return retained(opts, &compact, limit, "Без перекодирования", reporter);
+        let label = if recovered {
+            "Восстановлено без перекодирования"
+        } else {
+            "Без перекодирования"
+        };
+        return retained(opts, &compact, limit, label, reporter);
     }
     drop(compact);
     let mut available = 96 * 1024 * 1024;
@@ -594,6 +629,39 @@ mod tests {
     use crate::engine::{PreprocOpts, pdf::build_pdf};
     use crate::progress::NoopReporter;
 
+    fn jpeg_opts(dir: &std::path::Path, target_mb: f64) -> RunOpts {
+        RunOpts {
+            input: dir.join("input.pdf"),
+            output: dir.join("results"),
+            target_mb,
+            tolerance_mb: 10.0,
+            codec: CodecChoice::Jpeg,
+            preproc: PreprocOpts {
+                deskew: false,
+                despeckle: false,
+                flatten_threshold: 0,
+            },
+        }
+    }
+
+    fn with_wrong_startxref(bytes: &[u8]) -> Vec<u8> {
+        let marker = b"startxref";
+        let start = bytes
+            .windows(marker.len())
+            .rposition(|w| w == marker)
+            .unwrap();
+        let offset: usize = std::str::from_utf8(&bytes[start + marker.len()..])
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut damaged = bytes[..start].to_vec();
+        write!(damaged, "startxref\n{}\n%%EOF\n", offset + 1).unwrap();
+        damaged
+    }
+
     #[test]
     fn variants_keep_page_objects_and_respect_exact_limit() {
         let dir = tempfile::tempdir().unwrap();
@@ -620,34 +688,43 @@ mod tests {
         doc.get_dictionary_mut(page)
             .unwrap()
             .set("Annots", vec![annot.into()]);
-        let content = doc.get_page_content(page).unwrap();
+        let content = doc.get_page_content(page);
         doc.save(&input).unwrap();
         let original_bytes = fs::read(&input).unwrap();
-        let mut opts = RunOpts {
-            input: input.clone(),
-            output: dir.path().to_owned(),
-            target_mb: 0.009999,
-            tolerance_mb: 10.0,
-            codec: CodecChoice::Jpeg,
-            preproc: PreprocOpts {
-                deskew: false,
-                despeckle: false,
-                flatten_threshold: 0,
-            },
-        };
+        let mut opts = jpeg_opts(dir.path(), 0.009999);
+        let damaged = with_wrong_startxref(&original_bytes);
+        fs::write(&input, &damaged).unwrap();
         let first = run(&opts, &NoopReporter, &Default::default()).unwrap();
         assert!(first.variants.len() >= 2);
         for v in &first.variants {
             assert!(v.size_bytes <= 9999);
             assert_eq!(v.size_bytes, fs::metadata(&v.filename).unwrap().len());
             let candidate = Document::load(&v.filename).unwrap();
-            assert_eq!(candidate.get_page_content(page).unwrap(), content);
+            assert_eq!(candidate.get_page_content(page), content);
             assert_eq!(
                 candidate.get_object(annot).unwrap(),
                 doc.get_object(annot).unwrap()
             );
         }
         opts.target_mb = 1.0;
+        let repaired = run(&opts, &NoopReporter, &Default::default()).unwrap();
+        assert_eq!(fs::read(&input).unwrap(), damaged);
+        let strict = LoadOptions {
+            strict: true,
+            ..Default::default()
+        };
+        assert!(Document::load_mem_with_options(&damaged, strict.clone()).is_err());
+        let reopened = Document::load_with_options(&repaired.variants[0].filename, strict).unwrap();
+        assert_eq!(reopened.get_page_content(page), content);
+        assert_eq!(
+            reopened.get_object(annot).unwrap(),
+            doc.get_object(annot).unwrap()
+        );
+        assert_eq!(
+            read_image(&reopened, id).unwrap().pixels.as_bytes(),
+            read_image(&doc, id).unwrap().pixels.as_bytes()
+        );
+        fs::write(&input, &original_bytes).unwrap();
         let copy = run(&opts, &NoopReporter, &Default::default()).unwrap();
         let second = run(&opts, &NoopReporter, &Default::default()).unwrap();
         assert_ne!(copy.variants[0].filename, second.variants[0].filename);
@@ -660,5 +737,49 @@ mod tests {
         opts.target_mb = 0.0001;
         assert!(run(&opts, &NoopReporter, &Default::default()).is_err());
         assert!(!opts.output.exists());
+    }
+
+    #[test]
+    fn recovered_document_requires_complete_pages_and_preserves_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = jpeg_opts(dir.path(), 1.0);
+        let bytes = build_pdf(&[(vec![0], 1, 1, Cs::Gray, PdfFilter::Dct)], &[(20., 20.)]);
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        let image = *drawn_images(&doc).iter().next().unwrap();
+        doc.get_object_mut(image)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .remove(b"Filter");
+        let pages = doc
+            .catalog()
+            .unwrap()
+            .get(b"Pages")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let assert_rejected = |doc: &mut Document, expected: &str| {
+            let mut bytes = Vec::new();
+            doc.save_modern(&mut bytes).unwrap();
+            let damaged = with_wrong_startxref(&bytes);
+            fs::write(&opts.input, &damaged).unwrap();
+            let error = run(&opts, &NoopReporter, &Default::default())
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!opts.output.exists());
+            assert_eq!(fs::read(&opts.input).unwrap(), damaged);
+        };
+
+        doc.get_dictionary_mut(pages).unwrap().set("Count", 2);
+        assert_rejected(&mut doc, "все страницы");
+
+        doc.get_dictionary_mut(pages).unwrap().set("Count", 1);
+        let signature = doc.add_object(dictionary! {"Type" => "Sig"});
+        doc.catalog_mut()
+            .unwrap()
+            .set("Perms", dictionary! {"DocMDP" => signature});
+        assert_rejected(&mut doc, "подписью");
     }
 }

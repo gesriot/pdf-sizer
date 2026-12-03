@@ -36,7 +36,7 @@ The default limit is **19.7 MB** (19,700,000 bytes). Every probe starts with the
 * JPEGtrim requantizes existing JPEG coefficients at full resolution. For other rasters or smaller dimensions it starts with a high-quality JPEG. The search varies its perceptual threshold and image scale.
 * JPEG 2000 varies bitrate and can reduce resolution. MRC separates scan text and pictures, with a lossless CCITT G4 text mask inside a PDF form.
 * Image replacements keep page content, OCR, text, annotations, links and shared resources in the document. Supported inputs include common 8-bit grayscale and RGB JPEG, JPEG 2000, raw and Flate streams (including PNG predictors). Masked images, inline images and unsupported colour spaces stay in place. Their size can prevent reaching the limit. Encrypted and signed documents are excluded from rewriting.
-* A source that already fits is copied byte for byte. If lossless repacking alone reaches the limit, the app saves that version at original quality. The source file is always retained.
+* A readable source with a valid cross-reference table that already fits is copied byte for byte. The app can recover incorrect cross-reference offsets and rebuild damaged tables locally. It measures the repaired PDF against the same limit. If repacking alone is enough, it keeps the original image quality. The source file is always retained.
 
 ## Folder of images
 
@@ -148,7 +148,7 @@ will kill the process via SIGHUP).
 
 ## Build
 
-The project uses stable Rust. Run `rustup update stable` to get the latest release. Building MozJPEG also requires a C compiler.
+The project uses Rust 1.95.0 on all platforms. Rustup selects this version from `rust-toolchain.toml` when you build in the repository. Building MozJPEG also requires a C compiler.
 
 ```bash
 git clone <repo>

@@ -9,7 +9,7 @@ members = ["jpegtrim"]
 
 [dependencies]
 jpegtrim = { path = "jpegtrim" }
-lopdf = { version = "0.39", default-features = false }
+lopdf = { version = "0.47", default-features = false }
 flate2 = "1"
 tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
